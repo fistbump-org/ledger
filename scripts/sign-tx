@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""End-to-end SIGN_TX driver: send an unsigned Fistbump tx to the Ledger app
+in chunked APDUs, get back a 64-byte ECDSA sig + 1-byte sighash type, and
+assemble the full signed tx with the witness item appended.
+
+Usage:
+  ./scripts/sign-tx \
+    --path "44'/14159'/0'/0/0" \
+    --input-index 0 \
+    --value 10000000 \
+    --tx-hex 00000000010000....
+
+The unsigned tx hex is the *base* serialization (version, inputs, outputs,
+locktime — no witnesses). For a single-input P2WPKH spend, the resulting
+signed tx is just `<base_tx> || 02 41 <sig+sighash> 21 <compressed_pubkey>`.
+
+Exit code 0 = signed; nonzero = error or device rejection.
+"""
+import argparse
+import sys
+
+from ledgerwallet.transport import enumerate_devices
+
+CLA = 0xE0
+INS_GET_PUBKEY = 0x05
+INS_SIGN_TX = 0x06
+P2_MORE = 0x80
+P2_LAST = 0x00
+
+
+def open_device():
+    devs = enumerate_devices()
+    if not devs:
+        print("no Ledger device found", file=sys.stderr)
+        sys.exit(1)
+    t = devs[0]
+    t.open()
+    return t
+
+
+def parse_path(s: str) -> bytes:
+    """Encode a BIP-32 path string like 44'/14159'/0'/0/0 as APDU bytes:
+    `count(1) || components[count](BE u32, hardened bit set on quoted parts)`."""
+    parts = [p for p in s.lstrip("m/").split("/") if p]
+    out = bytearray([len(parts)])
+    for p in parts:
+        hardened = p.endswith("'")
+        n = int(p.rstrip("'"))
+        if hardened:
+            n |= 0x80000000
+        out.extend(n.to_bytes(4, "big"))
+    return bytes(out)
+
+
+def exchange(t, apdu: bytes, timeout_ms: int = 60000) -> tuple[bytes, int]:
+    print(f"-> {apdu.hex().upper()}", file=sys.stderr)
+    response = t.exchange(apdu, timeout=timeout_ms)
+    if len(response) < 2:
+        raise RuntimeError(f"short response: {response.hex()}")
+    sw = int.from_bytes(response[-2:], "big")
+    data = response[:-2]
+    print(f"<- sw={sw:04x} data={data.hex().upper()} ({len(data)} bytes)", file=sys.stderr)
+    if sw != 0x9000:
+        raise RuntimeError(f"APDU failed: sw={sw:04x}")
+    return data, sw
+
+
+def get_compressed_pubkey(t, path_bytes: bytes) -> bytes:
+    """Send GET_PUBKEY (no display) to fetch the 33-byte compressed pubkey."""
+    apdu = bytes([CLA, INS_GET_PUBKEY, 0, 0, len(path_bytes)]) + path_bytes
+    data, _ = exchange(t, apdu)
+    # response = pubkey_len(1) || pubkey(33) || cc_len(1) || cc(32) || addr_len(1) || addr
+    pubkey_len = data[0]
+    return data[1 : 1 + pubkey_len]
+
+
+def chunk_sign_tx(
+    t, path_bytes: bytes, input_index: int, value: int, sighash_type: int, tx_bytes: bytes
+) -> tuple[bytes, int]:
+    """Stream the SIGN_TX APDUs:
+       chunk 0 (P1=0, P2=more): path
+       chunk 1 (P1=1, P2=more or last): metadata + tx start
+       chunks 2..3 (P1=2..3): tx continuation
+    Returns (compact_sig_64B, sighash_byte)."""
+
+    # Chunk 0: path
+    apdu = bytes([CLA, INS_SIGN_TX, 0, P2_MORE, len(path_bytes)]) + path_bytes
+    exchange(t, apdu)
+
+    metadata = (
+        input_index.to_bytes(4, "big")
+        + value.to_bytes(8, "little")
+        + bytes([sighash_type])
+    )
+
+    # Pack metadata + tx into chunks 1..3 (max ~250 B per chunk).
+    payload = metadata + tx_bytes
+    MAX = 240
+    chunks = [payload[i : i + MAX] for i in range(0, len(payload), MAX)]
+    if not chunks:
+        raise RuntimeError("empty payload")
+    if len(chunks) > 3:
+        raise RuntimeError(f"tx too large: needs {len(chunks)} chunks, max 3")
+
+    last_response = None
+    for i, c in enumerate(chunks):
+        p1 = i + 1
+        p2 = P2_LAST if i == len(chunks) - 1 else P2_MORE
+        apdu = bytes([CLA, INS_SIGN_TX, p1, p2, len(c)]) + c
+        last_response, _ = exchange(t, apdu)
+
+    if last_response is None or len(last_response) != 65:
+        raise RuntimeError(
+            f"unexpected SIGN_TX response: got {len(last_response) if last_response else 0} bytes, want 65"
+        )
+    return last_response[:64], last_response[64]
+
+
+def encode_varint(n: int) -> bytes:
+    if n < 0xFD:
+        return bytes([n])
+    if n <= 0xFFFF:
+        return b"\xfd" + n.to_bytes(2, "little")
+    if n <= 0xFFFFFFFF:
+        return b"\xfe" + n.to_bytes(4, "little")
+    return b"\xff" + n.to_bytes(8, "little")
+
+
+def assemble_witness_tx(unsigned_tx: bytes, sig_with_sighash: bytes, pubkey: bytes) -> bytes:
+    """For a single-input P2WPKH spend, append the witness section:
+       per-input: varint(item_count=2) || varint(65) || sig+sighash || varint(33) || pubkey
+    """
+    witness = (
+        encode_varint(2)
+        + encode_varint(len(sig_with_sighash))
+        + sig_with_sighash
+        + encode_varint(len(pubkey))
+        + pubkey
+    )
+    return unsigned_tx + witness
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--path", required=True, help="BIP-32 path, e.g. 44'/14159'/0'/0/0")
+    ap.add_argument("--input-index", type=int, required=True)
+    ap.add_argument("--value", type=int, required=True, help="value of the input being spent, in bumps")
+    ap.add_argument("--sighash-type", type=lambda s: int(s, 0), default=0x01)
+    ap.add_argument("--tx-hex", required=True, help="unsigned tx hex (no witnesses)")
+    args = ap.parse_args()
+
+    path_bytes = parse_path(args.path)
+    tx_bytes = bytes.fromhex(args.tx_hex.strip())
+
+    t = open_device()
+    try:
+        compressed = get_compressed_pubkey(t, path_bytes)
+        print(f"# compressed pubkey: {compressed.hex().upper()}", file=sys.stderr)
+
+        sig_compact, sighash_byte = chunk_sign_tx(
+            t, path_bytes, args.input_index, args.value, args.sighash_type, tx_bytes
+        )
+        sig_with_sighash = sig_compact + bytes([sighash_byte])
+        print(f"# signature (64 B + sighash): {sig_with_sighash.hex().upper()}", file=sys.stderr)
+
+        signed = assemble_witness_tx(tx_bytes, sig_with_sighash, compressed)
+        print(signed.hex())
+        return 0
+    finally:
+        t.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

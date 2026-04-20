@@ -1,0 +1,46 @@
+[package]
+name = "app-fistbump"
+version = "0.1.0"
+authors = ["eskimo <eskimo@fistbump.org>", "Ledger SAS (boilerplate)"]
+edition = "2021"
+
+[dependencies]
+ledger_device_sdk = {version = "1.34.0", features = ["io_new"]}
+ledger_secure_sdk_sys = "1.15"
+serde = { version="1.0.192", default-features = false, features = ["derive"] }
+serde-json-core = "0.6.0"
+hex = { version = "0.4.3", default-features = false, features = ["serde", "alloc"] }
+numtoa = "0.2.4"
+arrayvec = { version = "0.7", default-features = false }
+bech32 = { version = "0.11", default-features = false, features = ["alloc"] }
+
+[build-dependencies]
+image = "0.25.7"
+
+[features]
+default = ["ledger_device_sdk/nano_nbgl"]
+debug = ["ledger_device_sdk/debug"]
+
+[package.metadata.ledger]
+curve = ["secp256k1"]
+flags = "0"
+path = ["44'/14159'"]
+name = "Fistbump"
+
+[package.metadata.ledger.nanox]
+icon = "icons/fistbump_14x14.gif"
+
+[package.metadata.ledger.nanosplus]
+icon = "icons/fistbump_14x14.gif"
+
+[package.metadata.ledger.stax]
+icon = "icons/fistbump_32x32.gif"
+
+[package.metadata.ledger.flex]
+icon = "icons/fistbump_40x40.gif"
+
+[package.metadata.ledger.apex_p]
+icon = "icons/fistbump_32x32.png"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("apex_p", "stax", "flex", "nanos", "nanox", "nanosplus"))'] }
