@@ -21,10 +21,12 @@ build-std-features = ["compiler-builtins-mem"]
 #[env]
 #HEAP_SIZE = "4096"
 
-# Native (no-Docker) build wiring. Adjust paths for your machine.
-# - LEDGER_SDK_PATH points at a clone of LedgerHQ/ledger-secure-sdk (API_LEVEL_26 or newer).
-# - The ARM toolchain (arm-none-eabi-gcc) must also be on PATH; the brew cask installs it
-#   to /Applications/ArmGNUToolchain/<version>/arm-none-eabi/bin and does NOT add it to PATH —
-#   either prepend it in your shell rc or wrap cargo invocations.
-[env]
-LEDGER_SDK_PATH = { value = "/Users/eskimo/.ledger-sdk/secure-sdk-25", force = false }
+# Native (no-Docker) build wiring.
+# - Set LEDGER_SDK_PATH in your shell to point at a clone of
+#   LedgerHQ/ledger-secure-sdk at the API_LEVEL matching your device firmware
+#   (Stax SE 1.9.1 → API_LEVEL_25). `scripts/build` defaults it to
+#   $HOME/.ledger-sdk/secure-sdk-25.
+# - The ARM toolchain (arm-none-eabi-gcc) must also be on PATH; the brew cask
+#   installs it to /Applications/ArmGNUToolchain/<version>/arm-none-eabi/bin
+#   and does NOT add it to PATH — either prepend it in your shell rc or use
+#   `scripts/build`, which wires both env vars automatically.
