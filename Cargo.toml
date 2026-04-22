@@ -1,6 +1,6 @@
 [package]
 name = "app-fistbump"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["eskimo <eskimo@fistbump.org>", "Ledger SAS (boilerplate)"]
 edition = "2021"
 

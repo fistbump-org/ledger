@@ -8,12 +8,25 @@ use ledger_device_sdk::hash::{sha3::Keccak256, HashInit};
 ///
 /// Each component represents one level in the path (e.g., m/44'/1'/0'/0/0 has 5 components).
 /// Hardened derivation is indicated by setting the high bit (>= 0x80000000).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Bip32Path(Vec<u32>);
 
 impl AsRef<[u32]> for Bip32Path {
     fn as_ref(&self) -> &[u32] {
         &self.0
+    }
+}
+
+impl Bip32Path {
+    /// Build a path from already-parsed u32 components (hardened bits
+    /// already set by the caller where appropriate). Used by the new
+    /// `SIGN_TX` state machine's `ADD_INPUT` handler, which parses the
+    /// path words off the wire itself and doesn't go through `TryFrom`.
+    pub fn from_raw(components: &[u32]) -> Result<Self, AppSW> {
+        if components.is_empty() || components.len() > 10 {
+            return Err(AppSW::WrongApduLength);
+        }
+        Ok(Bip32Path(components.to_vec()))
     }
 }
 

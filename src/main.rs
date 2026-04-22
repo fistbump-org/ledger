@@ -23,11 +23,13 @@ mod utils;
 mod app_ui {
     pub mod address;
     pub mod menu;
+    pub mod message;
     pub mod sign;
 }
 mod handlers {
     pub mod get_public_key;
     pub mod get_version;
+    pub mod sign_message;
     pub mod sign_tx;
 }
 
@@ -37,7 +39,11 @@ use app_ui::menu::ui_menu_main;
 use handlers::{
     get_public_key::handler_get_public_key,
     get_version::handler_get_version,
-    sign_tx::{handler_sign_tx, TxContext},
+    sign_message::handler_sign_message,
+    sign_tx::{
+        handler_sign_add_input, handler_sign_add_output, handler_sign_begin,
+        handler_sign_input, handler_sign_review, TxContext,
+    },
 };
 use ledger_device_sdk::io::{self, init_comm, ApduHeader, Comm, Command, Reply, StatusWords};
 use ledger_device_sdk::libcall::swap::CreateTxParams;
@@ -51,14 +57,17 @@ use ledger_device_sdk::nbgl::{NbglReviewStatus, StatusType};
 
 ledger_device_sdk::define_comm!(COMM);
 
-// P2 for last APDU to receive.
-const P2_SIGN_TX_LAST: u8 = 0x00;
-// P2 for more APDU to receive.
-const P2_SIGN_TX_MORE: u8 = 0x80;
-// P1 for first APDU number.
-const P1_SIGN_TX_START: u8 = 0x00;
-// P1 for maximum APDU number.
-const P1_SIGN_TX_MAX: u8 = 0x03;
+// SIGN_TX sub-op P1 selectors. Reusing INS=0x06 as a command group and
+// dispatching via P1 keeps the wire format simple and backwards-familiar.
+const P1_SIGN_BEGIN: u8 = 0x00; //            payload: tx_version||n_in||n_out||locktime
+const P1_SIGN_ADD_INPUT: u8 = 0x01; //        payload: prevout||seq||value||sighash||path||kind
+const P1_SIGN_ADD_OUTPUT: u8 = 0x02; //       payload: output bytes (chunked, P2 = MORE/LAST)
+const P1_SIGN_REVIEW: u8 = 0x03; //           payload: empty
+const P1_SIGN_INPUT: u8 = 0x04; //            payload: input_index(4 BE)
+
+// P2 for ADD_OUTPUT chunking.
+const P2_LAST: u8 = 0x00;
+const P2_MORE: u8 = 0x80;
 
 // Application status words.
 #[repr(u16)]
@@ -66,6 +75,7 @@ const P1_SIGN_TX_MAX: u8 = 0x03;
 pub enum AppSW {
     Deny = 0x6985,
     WrongP1P2 = 0x6A86,
+    WrongState = 0x6B00,
     InsNotSupported = 0x6D00,
     ClaNotSupported = 0x6E00,
     CommError = 0x6F00,
@@ -100,23 +110,19 @@ pub enum Instruction {
     GetVersion,
     GetAppName,
     GetPubkey { display: bool },
-    SignTx { chunk: u8, more: bool },
+    SignBegin,
+    SignAddInput,
+    SignAddOutput { more: bool },
+    SignReview,
+    SignInput,
+    SignMessage,
 }
 
 impl TryFrom<ApduHeader> for Instruction {
     type Error = AppSW;
 
-    /// APDU parsing logic.
-    ///
-    /// Parses INS, P1 and P2 bytes to build an [`Instruction`]. P1 and P2 are translated to
-    /// strongly typed variables depending on the APDU instruction code. Invalid INS, P1 or P2
-    /// values result in errors with a status word, which are automatically sent to the host by the
-    /// SDK.
-    ///
-    /// This design allows a clear separation of the APDU parsing logic and commands handling.
-    ///
-    /// Note that CLA is not checked here. Instead the method [`Comm::set_expected_cla`] is used in
-    /// [`sample_main`] to have this verification automatically performed by the SDK.
+    /// Parse INS/P1/P2 into an [`Instruction`]. CLA is filtered separately
+    /// by `Comm::set_expected_cla(0xe0)` in `normal_main`.
     fn try_from(value: ApduHeader) -> Result<Self, Self::Error> {
         match (value.ins, value.p1, value.p2) {
             (3, 0, 0) => Ok(Instruction::GetVersion),
@@ -124,14 +130,14 @@ impl TryFrom<ApduHeader> for Instruction {
             (5, 0 | 1, 0) => Ok(Instruction::GetPubkey {
                 display: value.p1 != 0,
             }),
-            (6, P1_SIGN_TX_START, P2_SIGN_TX_MORE)
-            | (6, 1..=P1_SIGN_TX_MAX, P2_SIGN_TX_LAST | P2_SIGN_TX_MORE) => {
-                Ok(Instruction::SignTx {
-                    chunk: value.p1,
-                    more: value.p2 == P2_SIGN_TX_MORE,
-                })
-            }
-            (3..=6, _, _) => Err(AppSW::WrongP1P2),
+            (6, P1_SIGN_BEGIN, 0) => Ok(Instruction::SignBegin),
+            (6, P1_SIGN_ADD_INPUT, 0) => Ok(Instruction::SignAddInput),
+            (6, P1_SIGN_ADD_OUTPUT, P2_LAST) => Ok(Instruction::SignAddOutput { more: false }),
+            (6, P1_SIGN_ADD_OUTPUT, P2_MORE) => Ok(Instruction::SignAddOutput { more: true }),
+            (6, P1_SIGN_REVIEW, 0) => Ok(Instruction::SignReview),
+            (6, P1_SIGN_INPUT, 0) => Ok(Instruction::SignInput),
+            (7, 0, 0) => Ok(Instruction::SignMessage),
+            (3..=7, _, _) => Err(AppSW::WrongP1P2),
             (_, _, _) => Err(AppSW::InsNotSupported),
         }
     }
@@ -146,24 +152,27 @@ fn show_status_and_home_if_needed(
     if tx_ctx.swap_params.is_some() {
         return;
     }
-    let (show_status, status_type) = match (ins, status) {
+    let success = *status == AppSW::Ok;
+    match (ins, status) {
         (Instruction::GetPubkey { display: true }, AppSW::Deny | AppSW::Ok) => {
-            (true, StatusType::Address)
+            // Address-verify success screen (3s auto-dismiss) then home.
+            NbglReviewStatus::new()
+                .status_type(StatusType::Address)
+                .show(comm, success);
+            tx_ctx.home.show_and_return();
         }
-        (Instruction::SignTx { .. }, AppSW::Deny | AppSW::Ok) if tx_ctx.finished() => {
-            (true, StatusType::Transaction)
+        (Instruction::SignReview, AppSW::Deny | AppSW::Ok) if tx_ctx.finished() => {
+            // Tx review done (user approved or rejected). Go straight to
+            // home without the NbglReviewStatus success screen: on BLE its
+            // sync wait can fail to auto-dismiss and block the next APDU.
+            // The wallet shows its own success UI once broadcast completes.
+            tx_ctx.home.show_and_return();
         }
-        (_, _) => (false, StatusType::Transaction),
-    };
-
-    if show_status {
-        let success = *status == AppSW::Ok;
-        NbglReviewStatus::new()
-            .status_type(status_type)
-            .show(comm, success);
-
-        // call home.show_and_return() to show home and setting screen
-        tx_ctx.home.show_and_return();
+        (Instruction::SignMessage, AppSW::Deny | AppSW::Ok) => {
+            // Same reason as the SignReview branch above.
+            tx_ctx.home.show_and_return();
+        }
+        _ => {}
     }
 }
 
@@ -250,6 +259,11 @@ fn handle_apdu<'a>(
         }
         Instruction::GetVersion => handler_get_version(command),
         Instruction::GetPubkey { display } => handler_get_public_key(command, *display),
-        Instruction::SignTx { chunk, more } => handler_sign_tx(command, *chunk, *more, ctx),
+        Instruction::SignBegin => handler_sign_begin(command, ctx),
+        Instruction::SignAddInput => handler_sign_add_input(command, ctx),
+        Instruction::SignAddOutput { more } => handler_sign_add_output(command, *more, ctx),
+        Instruction::SignReview => handler_sign_review(command, ctx),
+        Instruction::SignInput => handler_sign_input(command, ctx),
+        Instruction::SignMessage => handler_sign_message(command, ctx),
     }
 }
